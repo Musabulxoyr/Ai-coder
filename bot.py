@@ -56,11 +56,11 @@ PROVIDERS = [
         "vision": env("GEMINI_VISION_MODEL", "gemini-2.5-flash"),
     },
     {
-        "name": "nvidia",
-        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
-        "key": env("NVIDIA_KEY"),
-        "model": env("NVIDIA_MODEL", "z-ai/glm-5.2"),
-        "vision": env("NVIDIA_VISION_MODEL"),
+        "name": "sambanova",
+        "url": "https://api.sambanova.ai/v1/chat/completions",
+        "key": env("SAMBANOVA_KEY"),
+        "model": env("SAMBANOVA_MODEL", "gpt-oss-120b"),
+        "vision": env("SAMBANOVA_VISION_MODEL", "Llama-4-Maverick-17B-128E-Instruct"),
     },
     {
         "name": "cerebras",
