@@ -1,5 +1,6 @@
 import os
 import re
+import sqlite3
 import time
 import base64
 import asyncio
@@ -109,8 +110,76 @@ PROVIDERS = [
 MAX_TOKENS = 8000      # bitta so'rovda maksimal javob uzunligi
 MAX_CONTINUES = 4      # kesilsa, necha marta davom ettirish
 
-history = {}
 pro_mode = set()
+
+# ---------- Suhbat tarixi (SQLite, doimiy saqlanadi) ----------
+# Railway'da Volume ulab, mount path'ni /data qilsangiz, tarix deploy'dan keyin ham saqlanadi.
+DB_PATH = env("DB_PATH", "/data/chat.db" if os.path.isdir("/data") else "chat.db")
+MAX_CONTEXT_CHARS = int(env("MAX_CONTEXT_CHARS", "24000"))  # modelga yuboriladigan tarix hajmi
+MAX_CONTEXT_MSGS = int(env("MAX_CONTEXT_MSGS", "30"))
+
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS messages ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, session INTEGER, "
+    "role TEXT, content TEXT, ts TEXT DEFAULT CURRENT_TIMESTAMP)"
+)
+db.execute("CREATE TABLE IF NOT EXISTS sessions (user_id INTEGER PRIMARY KEY, current INTEGER)")
+db.commit()
+
+
+def get_session(uid: int) -> int:
+    row = db.execute("SELECT current FROM sessions WHERE user_id=?", (uid,)).fetchone()
+    if row:
+        return row[0]
+    db.execute("INSERT INTO sessions (user_id, current) VALUES (?, 1)", (uid,))
+    db.commit()
+    return 1
+
+
+def new_session(uid: int) -> int:
+    n = get_session(uid) + 1
+    db.execute("UPDATE sessions SET current=? WHERE user_id=?", (n, uid))
+    db.commit()
+    return n
+
+
+def save_msg(uid: int, role: str, content: str):
+    db.execute(
+        "INSERT INTO messages (user_id, session, role, content) VALUES (?, ?, ?, ?)",
+        (uid, get_session(uid), role, content),
+    )
+    db.commit()
+
+
+def load_context(uid: int):
+    """Joriy suhbatning oxirgi xabarlari (hajm chegarasi bilan)."""
+    rows = db.execute(
+        "SELECT role, content FROM messages WHERE user_id=? AND session=? "
+        "ORDER BY id DESC LIMIT ?",
+        (uid, get_session(uid), MAX_CONTEXT_MSGS),
+    ).fetchall()
+    out, total = [], 0
+    for role, content in rows:  # eng yangisidan boshlab
+        total += len(content)
+        if out and total > MAX_CONTEXT_CHARS:
+            break
+        out.append({"role": role, "content": content})
+    return out[::-1]
+
+
+def export_text(uid: int) -> str:
+    rows = db.execute(
+        "SELECT session, role, content, ts FROM messages WHERE user_id=? ORDER BY id",
+        (uid,),
+    ).fetchall()
+    parts = []
+    for session, role, content, ts in rows:
+        who = "SIZ" if role == "user" else "BOT"
+        parts.append(f"[{ts}] (suhbat {session}) {who}:\n{content}\n")
+    return "\n".join(parts)
+# ---------------------------------------------------------------
+
 cooldown = {}          # limiti tugagan provayderni vaqtincha o'tkazib yuborish
 
 
@@ -258,7 +327,8 @@ async def start(m: Message):
         return
     await m.answer(
         "Salom! Kod vazifangizni yozing yoki xato skrinshotini yuboring.\n\n"
-        "/new - suhbatni tozalash\n"
+        "/new - yangi suhbat boshlash (eskisi saqlanadi)\n"
+        "/export - butun tarixni fayl qilib olish\n"
         "/pro - o'z-o'zini tekshirish rejimi (aniqroq, lekin limitni ko'proq sarflaydi)\n"
         "/status - qaysi provayderlar ulangan\n"
         "/id - Telegram ID'ingizni ko'rish"
@@ -290,8 +360,21 @@ async def status(m: Message):
 async def new(m: Message):
     if not allowed(m):
         return
-    history[m.from_user.id] = []
-    await m.answer("Suhbat tozalandi.")
+    new_session(m.from_user.id)
+    await m.answer("Yangi suhbat boshlandi. Eski xabarlar saqlanib qoladi (/export bilan olasiz).")
+
+
+@dp.message(Command("export"))
+async def export(m: Message):
+    if not allowed(m):
+        return
+    text = export_text(m.from_user.id)
+    if not text:
+        await m.answer("Tarix hali bo'sh.")
+        return
+    await m.answer_document(
+        BufferedInputFile(text.encode("utf-8"), filename="tarix.txt")
+    )
 
 
 @dp.message(Command("pro"))
@@ -309,11 +392,10 @@ async def pro(m: Message):
 
 async def respond(m: Message, user_content, history_text: str, has_image: bool):
     uid = m.from_user.id
-    h = history.setdefault(uid, [])
     await bot.send_chat_action(m.chat.id, "typing")
 
-    # Tarixda faqat matn saqlanadi (rasm xotirani to'ldirmasligi uchun)
-    msgs = [{"role": "system", "content": SYSTEM}] + h[-9:]
+    # Bazada faqat matn saqlanadi (rasm hajmi katta bo'lgani uchun)
+    msgs = [{"role": "system", "content": SYSTEM}] + load_context(uid)
     msgs.append({"role": "user", "content": user_content})
 
     answer = await (
@@ -326,9 +408,8 @@ async def respond(m: Message, user_content, history_text: str, has_image: bool):
         await m.answer(msg)
         return
 
-    h.append({"role": "user", "content": history_text})
-    h.append({"role": "assistant", "content": answer})
-    h[:] = h[-10:]
+    save_msg(uid, "user", history_text)
+    save_msg(uid, "assistant", answer)
     await send_answer(m, answer)
 
 
