@@ -1,10 +1,12 @@
 import os
+import io
 import re
 import sqlite3
 import time
 import base64
 import asyncio
 import logging
+import zipfile
 
 import httpx
 from aiogram import Bot, Dispatcher, F
@@ -30,11 +32,12 @@ Kod yozganda quyidagi qoidalarga amal qil:
 5. Bilmasang yoki rasm aniq o'qilmasa, shuni ayt, taxmin qilma. Kod bo'lmagan savollarga oddiy, qisqa va do'stona javob ber.
 6. Kod ingliz tilida, tushuntirish o'zbekcha va qisqa.
 7. Oxirida: qanday ishga tushirish va nimani tekshirish kerakligini yoz.
-8. Har bir fayl kodini alohida ``` blokda ber va blokdan oldingi qatorga "Fayl: nom.py" deb yoz (masalan: Fayl: bot.py). Bir nechta fayl bo'lsa, har biri alohida blokda."""
+8. Har bir fayl kodini alohida ``` blokda ber va blokdan oldingi qatorga "Fayl: yo'l/nom.kengaytma" deb yoz (masalan: Fayl: bot.py). Papkali loyihada (Flutter, Node.js va boshqalar) to'liq yo'lni yoz: "Fayl: lib/main.dart", "Fayl: pubspec.yaml", "Fayl: server/index.js". Har bir fayl, hatto qisqa bo'lsa ham, alohida blokda va oldida "Fayl:" qatori bilan berilsin. Bir nechta fayl bo'lsa, ular bitta zip qilib yuboriladi."""
 
 REVIEW_SYSTEM = (
     "Sen kod reviewerisan. Berilgan javobdagi koddagi xatolarni top va "
     "tuzatilgan TO'LIQ versiyani ber. Xato bo'lmasa, javobni o'zgarishsiz qaytar. "
+    "Fayllar oldidagi 'Fayl: yo'l/nom' qatorlarini saqla. "
     "Tushuntirish o'zbekcha, kod ingliz tilida."
 )
 
@@ -284,10 +287,18 @@ EXT = {
     "java": "java", "kotlin": "kt", "cpp": "cpp", "c": "c", "go": "go",
     "php": "php", "yaml": "yml", "yml": "yml", "toml": "toml",
     "markdown": "md", "md": "md", "text": "txt", "txt": "txt",
+    "dart": "dart",
 }
 BLOCK_RE = re.compile(r"```([\w+-]*)[ \t]*\n(.*?)```", re.DOTALL)
-FILE_RE = re.compile(r"[Ff]ayl:?\s*\**`?([\w./-]+\.\w+)`?")
-MIN_LINES = 12  # shundan uzun kod fayl qilib yuboriladi
+FILE_RE = re.compile(
+    r"[Ff]ayl:?\s*\**`?([\w./-]+\.\w+|Procfile|Dockerfile)`?"
+)
+MIN_LINES = 12  # nomi yozilmagan blok shundan uzun bo'lsa fayl qilinadi
+
+
+def clean_name(name: str) -> str:
+    """Boshidagi './' va '/' ni olib tashlaydi (.github kabi nuqtali papkalar saqlanadi)."""
+    return re.sub(r"^(\./|/)+", "", name)
 
 
 def split_answer(answer: str):
@@ -295,30 +306,50 @@ def split_answer(answer: str):
     files, parts, last, used = [], [], 0, set()
     for match in BLOCK_RE.finditer(answer):
         lang, code = match.group(1).lower(), match.group(2)
-        if not code.strip() or code.count("\n") + 1 < MIN_LINES:
+        if not code.strip():
             continue
         before = answer[last : match.start()]
         found = FILE_RE.findall(before[-200:])
-        name = found[-1] if found else None
+        name = clean_name(found[-1]) if found else None
+        # "Fayl:" bilan nomi yozilgan blok qisqa bo'lsa ham fayl bo'ladi
+        if not name and code.count("\n") + 1 < MIN_LINES:
+            continue
         if not name or name in used:
             name = f"code_{len(files) + 1}.{EXT.get(lang, 'txt')}"
         used.add(name)
         files.append((name, code))
         parts.append(before)
-        parts.append(f"(fayl yuborildi: {name})")
+        parts.append(f"(📎 {name})")
         last = match.end()
     parts.append(answer[last:])
     return "".join(parts).strip(), files
+
+
+def make_zip(files) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, code in files:
+            if ".." in name:
+                continue
+            z.writestr(name, code)
+    return buf.getvalue()
 
 
 async def send_answer(m: Message, answer: str):
     text, files = split_answer(answer)
     if text:
         await send_long(m, text)
-    for name, code in files:
+    if len(files) >= 2:
+        # Bir nechta fayl: bitta zip (APK botga shuni tashlash mumkin)
         await m.answer_document(
-            BufferedInputFile(code.encode("utf-8"), filename=name)
+            BufferedInputFile(make_zip(files), filename="project.zip"),
+            caption=f"📦 {len(files)} ta fayl",
         )
+    else:
+        for name, code in files:
+            await m.answer_document(
+                BufferedInputFile(code.encode("utf-8"), filename=name.split("/")[-1])
+            )
 
 
 @dp.message(Command("start"))
